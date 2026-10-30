@@ -28,15 +28,17 @@ site's main branch only through `publish`, as a PR. That merge marks them publis
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 VERSION = "0.1.0"
 HERE = Path(__file__).resolve().parent
@@ -689,10 +691,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"help-next: another {cfg['name']} run is in progress", file=sys.stderr)
             return 0
         try:
-            return run(args, cfg, state)
+            with site_lock(cfg):
+                return run(args, cfg, state)
         except AgentFailed as e:
             print(f"help-next: {e}", file=sys.stderr)
             return 1
+
+
+@contextlib.contextmanager
+def site_lock(cfg: Dict[str, Any]) -> Iterator[None]:
+    """Plans for several apps can share one drafts worktree: a run waits for the others on the same worktree
+    (by its path) instead of skipping, so a nightly job per app can start at the same time."""
+    if not cfg.get("site"):
+        yield
+        return
+    wt = plan_path(cfg, cfg["site"]["worktree"]).resolve()
+    STATE_HOME.mkdir(parents=True, exist_ok=True)
+    with (STATE_HOME / f"site-{hashlib.sha1(str(wt).encode()).hexdigest()[:12]}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:

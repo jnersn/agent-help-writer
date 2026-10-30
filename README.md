@@ -122,6 +122,9 @@ written while the worktree is busy is kept, and `approve` adds it later.
   code sources stay in `output_dir`.
 - The worktree links the main checkout's untracked `shared` paths (default
   `["node_modules"]`; add, for example, a dev server's certificate folder).
+- Plans for several apps can share one worktree and branch (one site
+  repository holding several sites). A run waits for any other run on the
+  same worktree, so nightly jobs for different apps can be scheduled together.
 - `publish` builds its PR on a fresh branch from `base` in a temporary
   worktree. It runs `build_command` there, so committed outputs such as a
   sitemap are up to date.
