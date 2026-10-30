@@ -161,5 +161,5 @@ python3 -m unittest discover -s tests
 
 - Drift checks: re-review articles whose `sources` changed since `app_commit`.
 - Screenshots taken by UI tests in place of the placeholders.
-- Translations: the site supports `/<lang>/help/<id>`, but the writer only
+- Translations: the example site supports `/<lang>/support/<id>`, but the writer only
   writes the default language.
