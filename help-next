@@ -517,10 +517,12 @@ def site_paths(cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Path, Path]:
     return site, plan_path(cfg, site["repo"]), plan_path(cfg, site["worktree"])
 
 
-def link_node_modules(repo: Path, wt: Path) -> None:
-    """Worktrees share git objects but not untracked files: borrow the main checkout's node_modules."""
-    if (repo / "node_modules").is_dir() and not (wt / "node_modules").exists():
-        (wt / "node_modules").symlink_to(repo / "node_modules")
+def link_shared(site: Dict[str, Any], repo: Path, wt: Path) -> None:
+    """Worktrees share git objects but not untracked files: link the main checkout's `shared` paths (default
+    node_modules), such as dependencies or a dev server's certificate."""
+    for name in site.get("shared", ["node_modules"]):
+        if (repo / name).exists() and not (wt / name).exists():
+            (wt / name).symlink_to(repo / name)
 
 
 def prepare_site(cfg: Dict[str, Any]) -> Path:
@@ -533,7 +535,7 @@ def prepare_site(cfg: Dict[str, Any]) -> Path:
         has_branch = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                     capture_output=True).returncode == 0
         git(repo, "worktree", "add", "-q", *([str(wt), branch] if has_branch else ["-b", branch, str(wt), base]))
-    link_node_modules(repo, wt)
+    link_shared(site, repo, wt)
     if git(wt, "status", "--porcelain", "--untracked-files=no").strip():
         raise SystemExit(f"help-next: {wt} has uncommitted changes; commit or discard them first")
     if git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() != branch:
@@ -609,14 +611,14 @@ def publish(cfg: Dict[str, Any], state: Path, topics: List[Topic]) -> None:
         git(repo, "worktree", "remove", "--force", str(pub))
     git(repo, "worktree", "add", "-q", "-b", branch, str(pub), site.get("base", "origin/main"))
     try:
-        link_node_modules(repo, pub)
+        link_shared(site, repo, pub)
         for t in ready:
             target = site_file(cfg, pub, t["id"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(site_file(cfg, drafts, t["id"]).read_text())
         if site.get("build_command"):  # regenerates the committed outputs, such as the sitemap
             subprocess.run(site["build_command"], cwd=pub, check=True, stdout=subprocess.DEVNULL)
-        git(pub, "add", "-A", "--", ":!node_modules")
+        git(pub, "add", "-A", "--", *[f":!{name}" for name in site.get("shared", ["node_modules"])])
         titles = [t["title"] for t in ready]
         git(pub, "commit", "-q", "-m", f"{site.get('pr_title', 'Publish help articles')}: " + ", ".join(titles))
         git(pub, "push", "-q", "-u", site.get("remote", "origin"), branch)

@@ -120,7 +120,8 @@ written while the worktree is busy is kept, and `approve` adds it later.
   (`how-to`, `reference` or `troubleshooting`, from the topic's kind),
   `status` (`draft`, or `published` once approved) and `dateModified`. The
   code sources stay in `output_dir`.
-- The worktree borrows the main checkout's `node_modules` through a symlink.
+- The worktree links the main checkout's untracked `shared` paths (default
+  `["node_modules"]`; add, for example, a dev server's certificate folder).
 - `publish` builds its PR on a fresh branch from `base` in a temporary
   worktree. It runs `build_command` there, so committed outputs such as a
   sitemap are up to date.
