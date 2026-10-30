@@ -265,5 +265,13 @@ class SiteTests(EndToEndTests):
         self.assertEqual((self.drafts / "README.md").read_text(), "new on main\n")
 
 
+class BriefTests(unittest.TestCase):
+    def test_site_text_or_site_block_description(self):
+        self.assertIn("Site: example.app", hn.brief("writer", {"app": "A", "site": "example.app"}, "a" * 40, []))
+        text = hn.brief("writer", {"app": "A", "site": {"description": "example.app Support", "repo": "/x"}}, "a" * 40, [])
+        self.assertIn("Site: example.app Support", text)
+        self.assertNotIn("/x", text)
+        self.assertNotIn("Site:", hn.brief("writer", {"app": "A", "site": {"repo": "/x"}}, "a" * 40, []))
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@
   "ref": "origin/main",
   "fetch": true,
   "audience": "People who use the Example iPhone app; most are new to it and read the help on their phone.",
-  "site": "example.app, a small product site; help articles appear under /help, each on its own page.",
+  "site": "example.app, a small product site; help articles are listed on its Support page and each has its own page at /support/<id>.",
   "style": "British English. Short sentences. Bold for controls.",
   "output_dir": "~/src/example-site/content/help",
   "state_dir": "~/.local/state/agent-help-writer/example-app",

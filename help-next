@@ -308,8 +308,10 @@ def brief(role: str, cfg: Dict[str, Any], head: str, extra: List[str]) -> str:
     ]
     if cfg.get("audience"):
         lines.append(f"Readers: {cfg['audience']}")
-    if cfg.get("site"):
-        lines.append(f"Site: {cfg['site']}")
+    site = cfg.get("site")
+    about = site.get("description") if isinstance(site, dict) else site
+    if about:
+        lines.append(f"Site: {about}")
     if cfg.get("style"):
         lines.append(f"House style: {cfg['style']}")
     return "\n".join(lines + extra + ["Aim to finish within about 40 turns."])

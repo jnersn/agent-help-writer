@@ -82,7 +82,8 @@ help-next example-app publish         # one PR with every approved article
 | `release_tags` | Optional: read the newest tag matching this pattern (`v*`) instead of `ref`, so articles describe the released app, not unreleased work |
 | `sections` | Optional: the site's help sections, `[{"id", "title"}]`; the planner puts each topic in one |
 | `site` | Optional: where drafts are reviewed and published (below) |
-| `audience`, `site`, `style` | Passed to every agent: who reads the articles, where they appear, house style |
+| `audience`, `style` | Passed to every agent: who reads the articles, house style |
+| `site` as text, or `site.description` | Passed to every agent: where the articles appear |
 | `output_dir` | Where finished articles go, as `<id>.md` |
 | `state_dir` | `topics.json`, `ledger.jsonl`, `runs/` and the app checkout (default `~/.local/state/agent-help-writer/<name>`) |
 | `propose`, `min_waiting` | Topics per planning run (5), and how few proposed topics make `next` plan again (2) |
@@ -108,6 +109,7 @@ written while the worktree is busy is kept, and `approve` adds it later.
   "worktree": "~/src/example-site-help",
   "branch": "help/example",
   "base": "origin/main",
+  "description": "example.app; articles are listed on its Support page, each at /support/<id>.",
   "content_dir": "apps/example-web/content/help/en",
   "build_command": ["node", "apps/example-web/scripts/build-help.mjs"],
   "github_repo": "example/example-site",
