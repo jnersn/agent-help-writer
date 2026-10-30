@@ -40,12 +40,15 @@ plan ──► topics.json ──► write ─► writer ─► reviewer ─┬�
   code, then completeness against the topic's questions, the rules (no code
   names in the body, no unreleased features) and readability. It passes the
   article when nothing blocking is left and at most two minor findings remain.
-- **Owner.** Reads the result:
-  - `written` articles are ready to publish;
-  - `needs-review` articles have open findings, kept in the run directory.
-
-  `help-next PLAN set ID rejected|proposed|published` records the decision.
-  `--note` passes guidance to the writer for the next attempt.
+- **Owner.** Reviews each article on the site's dev server, where it appears
+  as a draft exactly as it will ship (see "The site"). A `needs-review`
+  article also has open findings, kept in its run directory. Then:
+  - `help-next PLAN approve ID` marks it ready to publish;
+  - `help-next PLAN reject ID --note "…"` removes the draft and queues the
+    topic again; the writer gets the note;
+  - `help-next PLAN drop ID` removes the draft and retires the topic;
+  - `help-next PLAN publish` opens one PR with everything approved. When the
+    PR merges, its topics become `published`.
 
 All agents run in a detached checkout of the app and cannot write anything.
 The script parses their replies and stores the results.
@@ -68,12 +71,17 @@ help-next example-app plan
 help-next example-app list
 help-next example-app write           # the top proposed topic
 help-next example-app next            # scheduled: plan when fewer than min_waiting wait, then write one
+help-next example-app approve ID      # after reviewing the draft on the site's dev server
+help-next example-app publish         # one PR with every approved article
 ```
 
 | Plan key | Meaning |
 |---|---|
 | `name`, `app` | Short id (for the state directory) and the app's display name |
-| `repo`, `ref`, `fetch` | The app's git repository, the ref to read (default `HEAD`), and whether to fetch `remote` (default `origin`) first, for a ref such as `origin/main` |
+| `repo`, `ref`, `fetch` | The app's git repository, the ref to read (default `HEAD`), and whether to fetch `remote` (default `origin`) and its tags first, for a ref such as `origin/main` |
+| `release_tags` | Optional: read the newest tag matching this pattern (`v*`) instead of `ref`, so articles describe the released app, not unreleased work |
+| `sections` | Optional: the site's help sections, `[{"id", "title"}]`; the planner puts each topic in one |
+| `site` | Optional: where drafts are reviewed and published (below) |
 | `audience`, `site`, `style` | Passed to every agent: who reads the articles, where they appear, house style |
 | `output_dir` | Where finished articles go, as `<id>.md` |
 | `state_dir` | `topics.json`, `ledger.jsonl`, `runs/` and the app checkout (default `~/.local/state/agent-help-writer/<name>`) |
@@ -83,6 +91,40 @@ help-next example-app next            # scheduled: plan when fewer than min_wait
 | `issues_command` | Optional: prints recent issue titles, a weak signal for the planner |
 | `agents` | Optional: agent commands tried in turn until one replies (as in `agent-review-scheduler`): `command` with `{prompt}`, `{model}`, `{effort}`; `output` `claude-json` or `text`; `unset_env`; `api_key_command` |
 | `prompts_dir` | Optional: your own `common.md`, `planner.md`, `writer.md`, `reviewer.md` |
+
+## The site
+
+With a `site` block, every written article is also committed, as a draft,
+to a long-lived branch in a worktree of the site's repository. Run the site's
+dev server in that worktree to review drafts as they will look in production.
+The site must build drafts only on its dev server. help-next merges the site's
+base into the branch before each change (a merge commit, never a rebase), and
+it refuses to touch the worktree while it has uncommitted changes. An article
+written while the worktree is busy is kept, and `approve` adds it later.
+
+```json
+"site": {
+  "repo": "~/src/example-site",
+  "worktree": "~/src/example-site-help",
+  "branch": "help/example",
+  "base": "origin/main",
+  "content_dir": "apps/example-web/content/help/en",
+  "build_command": ["node", "apps/example-web/scripts/build-help.mjs"],
+  "github_repo": "example/example-site",
+  "pr_title": "Publish Example help articles",
+  "pr_footer": "Refs example/example-app#8"
+}
+```
+
+- The site's article file has `title`, `summary`, `section`, `contentType`
+  (`how-to`, `reference` or `troubleshooting`, from the topic's kind),
+  `status` (`draft`, or `published` once approved) and `dateModified`. The
+  code sources stay in `output_dir`.
+- The worktree borrows the main checkout's `node_modules` through a symlink.
+- `publish` builds its PR on a fresh branch from `base` in a temporary
+  worktree. It runs `build_command` there, so committed outputs such as a
+  sitemap are up to date.
+- `gh` must be signed in; set `gh` to another command to replace it.
 
 ## Articles
 
@@ -115,4 +157,5 @@ python3 -m unittest discover -s tests
 
 - Drift checks: re-review articles whose `sources` changed since `app_commit`.
 - Screenshots taken by UI tests in place of the placeholders.
-- Opening a PR on the site repository instead of writing to `output_dir`.
+- Translations: the site supports `/<lang>/help/<id>`, but the writer only
+  writes the default language.

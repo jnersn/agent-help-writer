@@ -6,18 +6,24 @@
   help-next PLAN write [ID]         write one topic (the top proposed one by default): writer and reviewer
                                     loop until the reviewer passes it or the rounds run out
   help-next PLAN next               the scheduled job: plan when few topics are waiting, then write the top one
-  help-next PLAN set ID STATUS      record the owner's decision: rejected, proposed or published
+  help-next PLAN approve ID         mark a written draft ready to publish (site plans)
+  help-next PLAN reject ID --note   remove the draft and have it rewritten with the note
+  help-next PLAN drop ID            remove the draft and retire the topic
+  help-next PLAN publish            open one PR on the site with every approved article
+  help-next PLAN set ID STATUS      record a decision by hand: rejected, proposed or published
   --dry                             cheap model; nothing is stored, the output is printed
 
 PLAN is a help-plan.json file, a directory holding one, or a name looked up as
-~/.config/agent-help-writer/<name>/help-plan.json. The plan names the app's repository, the readers and the
-site, where articles go and which agent commands to run.
+~/.config/agent-help-writer/<name>/help-plan.json. The plan names the app's repository (and which ref or release
+tag to read), the readers, where articles go and which agent commands to run.
 
 Every agent reads a detached checkout of the app and can't write anything: the planner returns topics as JSON,
 the writer returns the article as text and the reviewer returns a verdict as JSON. This script stores them.
 Topics live in topics.json in the state directory, every run is appended to ledger.jsonl there, and each run's
-prompts, drafts and reviews are kept under runs/. Finished articles are Markdown files with front matter in the
-plan's output_dir, ready to be imported by the site.
+prompts, drafts and reviews are kept under runs/. Each article, with its code sources, is kept in the plan's
+output_dir. When the plan has a `site`, the article is also committed as a draft to a long-lived branch in a
+worktree of the site's repository, where the site's dev server shows it for review; approved articles reach the
+site's main branch only through `publish`, as a PR. That merge marks them published.
 """
 from __future__ import annotations
 
@@ -36,8 +42,9 @@ VERSION = "0.1.0"
 HERE = Path(__file__).resolve().parent
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "agent-help-writer"
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "agent-help-writer"
-STATUSES = ("proposed", "written", "needs-review", "rejected", "published")
+STATUSES = ("proposed", "written", "needs-review", "approved", "in-pr", "published", "rejected")
 OWNER_STATUSES = ("proposed", "rejected", "published")
+CONTENT_TYPES = {"flow": "how-to", "feature": "reference", "troubleshooting": "troubleshooting"}
 KINDS = ("flow", "feature", "troubleshooting")
 ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)\n```", re.S)
@@ -133,8 +140,9 @@ def next_topic(topics: List[Topic]) -> Optional[Topic]:
     return min(waiting, key=lambda t: (-t["impact"], t["proposed_at"])) if waiting else None
 
 
-def clean_topic(raw: Any) -> Optional[Topic]:
-    """A planner topic with the fields this script relies on, or None when it is unusable."""
+def clean_topic(raw: Any, sections: Optional[List[str]] = None) -> Optional[Topic]:
+    """A planner topic with the fields this script relies on, or None when it is unusable. An unknown section
+    falls back to the plan's first one."""
     if not isinstance(raw, dict):
         return None
     tid, title = str(raw.get("id", "")).strip(), str(raw.get("title", "")).strip()
@@ -146,15 +154,18 @@ def clean_topic(raw: Any) -> Optional[Topic]:
         impact = 1
     kind = raw.get("kind") if raw.get("kind") in KINDS else "flow"
     as_list = lambda v: [str(x) for x in v] if isinstance(v, list) else []
-    return {"id": tid, "title": title, "kind": kind, "impact": impact, "why": str(raw.get("why", "")),
-            "entry_points": as_list(raw.get("entry_points")), "questions": as_list(raw.get("questions"))}
+    topic = {"id": tid, "title": title, "kind": kind, "impact": impact, "why": str(raw.get("why", "")),
+             "entry_points": as_list(raw.get("entry_points")), "questions": as_list(raw.get("questions"))}
+    if sections:
+        topic["section"] = raw.get("section") if raw.get("section") in sections else sections[0]
+    return topic
 
 
-def merge_topics(topics: List[Topic], proposed: List[Any], head: str) -> List[Topic]:
+def merge_topics(topics: List[Topic], proposed: List[Any], head: str, sections: Optional[List[str]] = None) -> List[Topic]:
     """Add the planner's new topics; ids already known (in any status) are skipped. Returns the added ones."""
     known, added = {t["id"] for t in topics}, []
     for raw in proposed:
-        t = clean_topic(raw)
+        t = clean_topic(raw, sections)
         if not t or t["id"] in known:
             continue
         t.update(status="proposed", proposed_at=now_iso(), app_commit=head)
@@ -261,12 +272,24 @@ class Runner:
         raise AgentFailed(f"every agent command failed for {step}; see {self.log}")
 
 
+def resolve_ref(cfg: Dict[str, Any], repo: Path) -> str:
+    """The ref the agents read: the newest tag matching `release_tags` (the released app) when the plan sets it,
+    otherwise `ref` (default HEAD)."""
+    pattern = cfg.get("release_tags")
+    if not pattern:
+        return cfg.get("ref", "HEAD")
+    tags = git(repo, "tag", "--list", pattern, "--sort=-version:refname").split()
+    if not tags:
+        raise SystemExit(f"help-next: no tag in {repo} matches release_tags {pattern!r}")
+    return tags[0]
+
+
 def prepare_worktree(cfg: Dict[str, Any], state: Path) -> Tuple[Path, str]:
     """A detached checkout of the app at the configured ref, the agents' working directory."""
     repo, wt = plan_path(cfg, cfg["repo"]), state / "worktree"
     if cfg.get("fetch"):
-        git(repo, "fetch", "-q", cfg.get("remote", "origin"))
-    head = git(repo, "rev-parse", cfg.get("ref", "HEAD")).strip()
+        git(repo, "fetch", "-q", "--tags", cfg.get("remote", "origin"))
+    head = git(repo, "rev-parse", resolve_ref(cfg, repo) + "^{commit}").strip()
     if not wt.exists():
         git(repo, "worktree", "add", "-q", "--detach", str(wt), head)
     git(wt, "checkout", "-q", "--detach", head)
@@ -318,13 +341,16 @@ def do_plan(cfg: Dict[str, Any], state: Path, topics: List[Topic], dry: bool) ->
         files["issues.md"] = issues
     runner.inputs("planner", files)
     extra = [f"Propose at most {count} new topics."]
+    if cfg.get("sections"):
+        extra.append("Put each topic in one of these help-centre sections (the `section` field, by id): " +
+                     "; ".join(f"{sec['id']} ({sec['title']})" for sec in cfg["sections"]) + ".")
     if issues:
         extra.append("Recent issues are in `.help/issues.md`.")
     reply = runner.run("plan", brief("planner", cfg, head, extra))
     data = last_json_block(reply)
     if not isinstance(data, dict) or not isinstance(data.get("topics"), list):
         raise AgentFailed(f"the planner's reply has no topics JSON; see {runner.run_dir}/plan.md")
-    added = merge_topics(topics, data["topics"][:count], head)
+    added = merge_topics(topics, data["topics"][:count], head, [sec["id"] for sec in cfg.get("sections", [])])
     if not dry:
         save_topics(state, topics)
         append_ledger(state, {"at": now_iso(), "action": "plan", "head": head, "added": [t["id"] for t in added],
@@ -465,6 +491,12 @@ def do_write(cfg: Dict[str, Any], state: Path, topics: List[Topic], topic: Topic
             (runner.run_dir / "open-findings.md").write_text(findings_md(findings))
         topic.update(status=status, written_at=now_iso(), app_commit=head, rounds=n, article=str(target),
                      run=runner.run_dir.name, open_findings=len(findings) if verdict != "pass" else 0)
+        if cfg.get("site"):
+            try:
+                site_commit(cfg, {topic["id"]: site_article(cfg, topic, meta, body, "draft")},
+                            f"Help draft: {meta['title']} ({verdict} after {n} round(s))")
+            except (SystemExit, subprocess.CalledProcessError) as e:  # the article is kept; approve adds it later
+                print(f"help-next: the draft was not added to the site: {e}", file=sys.stderr)
         save_topics(state, topics)
         append_ledger(state, {"at": now_iso(), "action": "write", "topic": topic["id"], "head": head, "verdict": verdict,
                               "rounds": n, "cost_usd": round(runner.cost, 2), "run": runner.run_dir.name})
@@ -474,6 +506,149 @@ def do_write(cfg: Dict[str, Any], state: Path, topics: List[Topic], topic: Topic
     if dry:
         print(article)
     return status
+
+
+# The site: drafts on a long-lived branch in a worktree of the site repository, approved articles published by PR
+
+def site_paths(cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Path, Path]:
+    site = cfg.get("site")
+    if not site:
+        raise SystemExit("help-next: the plan has no `site`; approve, reject, drop and publish need one")
+    return site, plan_path(cfg, site["repo"]), plan_path(cfg, site["worktree"])
+
+
+def link_node_modules(repo: Path, wt: Path) -> None:
+    """Worktrees share git objects but not untracked files: borrow the main checkout's node_modules."""
+    if (repo / "node_modules").is_dir() and not (wt / "node_modules").exists():
+        (wt / "node_modules").symlink_to(repo / "node_modules")
+
+
+def prepare_site(cfg: Dict[str, Any]) -> Path:
+    """The drafts worktree on the drafts branch, with the site's base merged in (a merge commit, never a rebase,
+    so the branch is never rewritten). Refuses to touch a worktree with uncommitted changes."""
+    site, repo, wt = site_paths(cfg)
+    branch, base = site["branch"], site.get("base", "origin/main")
+    git(repo, "fetch", "-q", base.split("/")[0])
+    if not wt.exists():
+        has_branch = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                                    capture_output=True).returncode == 0
+        git(repo, "worktree", "add", "-q", *([str(wt), branch] if has_branch else ["-b", branch, str(wt), base]))
+    link_node_modules(repo, wt)
+    if git(wt, "status", "--porcelain", "--untracked-files=no").strip():
+        raise SystemExit(f"help-next: {wt} has uncommitted changes; commit or discard them first")
+    if git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() != branch:
+        git(wt, "checkout", "-q", branch)
+    res = subprocess.run(["git", "-C", str(wt), "merge", "-q", "--no-edit", base], capture_output=True, text=True)
+    if res.returncode != 0:
+        subprocess.run(["git", "-C", str(wt), "merge", "--abort"], capture_output=True)
+        raise SystemExit(f"help-next: merging {base} into {branch} failed; resolve it in {wt}\n{res.stderr}")
+    return wt
+
+
+def yaml_single(value: str) -> str:
+    """A single-quoted YAML scalar, the form the site's front-matter parser reads back exactly."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def site_article(cfg: Dict[str, Any], topic: Topic, meta: Dict[str, Any], body: str, status: str) -> str:
+    """The article as the site stores it: no code sources (they stay in the state directory), today's date."""
+    lines = ["---", f"title: {yaml_single(meta['title'])}", f"summary: {yaml_single(meta['summary'])}"]
+    if topic.get("section"):
+        lines.append(f"section: {topic['section']}")
+    lines += [f"contentType: {CONTENT_TYPES[topic['kind']]}", f"status: {status}",
+              f"dateModified: {dt.date.today().isoformat()}", "---", ""]
+    return "\n".join(lines) + body.strip() + "\n"
+
+
+def site_file(cfg: Dict[str, Any], wt: Path, topic_id: str) -> Path:
+    return wt / cfg["site"]["content_dir"] / f"{topic_id}.md"
+
+
+def site_commit(cfg: Dict[str, Any], files: Dict[str, Optional[str]], message: str) -> None:
+    """Write (text) or delete (None) the articles by topic id on the drafts branch and commit them."""
+    wt = prepare_site(cfg)
+    for topic_id, text in files.items():
+        path = site_file(cfg, wt, topic_id)
+        if text is None:
+            if path.exists():
+                git(wt, "rm", "-q", str(path))
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git(wt, "add", str(path))
+    if git(wt, "diff", "--cached", "--name-only").strip():
+        git(wt, "commit", "-q", "-m", message)
+
+
+def approve(cfg: Dict[str, Any], topic: Topic) -> None:
+    if topic["status"] not in ("written", "needs-review"):
+        raise SystemExit(f"help-next: {topic['id']} is {topic['status']}; only written or needs-review articles can be approved")
+    wt = prepare_site(cfg)
+    path = site_file(cfg, wt, topic["id"])
+    if path.exists():
+        text = path.read_text()
+    else:  # the draft never reached the site (its worktree was busy): rebuild it from the stored article
+        meta, body = parse_front_matter(Path(topic["article"]).read_text())
+        text = site_article(cfg, topic, meta, body, "draft")
+    text = re.sub(r"^status: draft$", "status: published", text, count=1, flags=re.M)
+    text = re.sub(r"^dateModified: .*$", f"dateModified: {dt.date.today().isoformat()}", text, count=1, flags=re.M)
+    site_commit(cfg, {topic["id"]: text}, f"Approve help article: {topic['title']}")
+
+
+def publish(cfg: Dict[str, Any], state: Path, topics: List[Topic]) -> None:
+    """One PR on the site repository with every approved article, from a fresh branch off the base."""
+    site, repo, _ = site_paths(cfg)
+    ready = [t for t in topics if t["status"] == "approved"]
+    if not ready:
+        print("help-next: nothing approved to publish")
+        return
+    drafts = prepare_site(cfg)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+    branch, pub = f"{site['branch']}-publish-{stamp}", state / "publish"
+    if pub.exists():
+        git(repo, "worktree", "remove", "--force", str(pub))
+    git(repo, "worktree", "add", "-q", "-b", branch, str(pub), site.get("base", "origin/main"))
+    try:
+        link_node_modules(repo, pub)
+        for t in ready:
+            target = site_file(cfg, pub, t["id"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(site_file(cfg, drafts, t["id"]).read_text())
+        if site.get("build_command"):  # regenerates the committed outputs, such as the sitemap
+            subprocess.run(site["build_command"], cwd=pub, check=True, stdout=subprocess.DEVNULL)
+        git(pub, "add", "-A", "--", ":!node_modules")
+        titles = [t["title"] for t in ready]
+        git(pub, "commit", "-q", "-m", f"{site.get('pr_title', 'Publish help articles')}: " + ", ".join(titles))
+        git(pub, "push", "-q", "-u", site.get("remote", "origin"), branch)
+        body = "\n".join(["Help articles approved on the dev server:", ""] + [f"- {t}" for t in titles] +
+                         ([""] + [site["pr_footer"]] if site.get("pr_footer") else []))
+        res = subprocess.run(site.get("gh", ["gh"]) + ["pr", "create", "-R", site["github_repo"], "--head", branch,
+                              "--title", site.get("pr_title", "Publish help articles"), "--body", body],
+                             capture_output=True, text=True, check=True)
+        url = res.stdout.strip().splitlines()[-1]
+    finally:
+        git(repo, "worktree", "remove", "--force", str(pub))
+    for t in ready:
+        t.update(status="in-pr", pr=url)
+    save_topics(state, topics)
+    append_ledger(state, {"at": now_iso(), "action": "publish", "topics": [t["id"] for t in ready], "pr": url})
+    print(f"opened {url} with {len(ready)} article(s)")
+
+
+def sync_published(cfg: Dict[str, Any], topics: List[Topic]) -> bool:
+    """Topics whose PR merged become published; a closed PR returns them to approved. True when any changed."""
+    changed = False
+    for t in topics:
+        if t["status"] != "in-pr" or not t.get("pr"):
+            continue
+        res = subprocess.run(cfg["site"].get("gh", ["gh"]) + ["pr", "view", t["pr"], "--json", "state", "-q", ".state"],
+                             capture_output=True, text=True)
+        state = res.stdout.strip()
+        if state == "MERGED":
+            t["status"], changed = "published", True
+        elif state == "CLOSED":
+            t["status"], changed = "approved", True
+    return changed
 
 
 def new_run_dir(state: Path, what: str) -> Path:
@@ -495,10 +670,10 @@ def print_topics(topics: List[Topic]) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="help-next", description=__doc__.split("\n\n")[0])
     ap.add_argument("plan_file", metavar="PLAN", help="help-plan.json, its directory, or a name under " + str(CONFIG_HOME))
-    ap.add_argument("action", choices=("plan", "list", "write", "next", "set"))
-    ap.add_argument("args", nargs="*", help="write: [ID]; set: ID STATUS")
+    ap.add_argument("action", choices=("plan", "list", "write", "next", "approve", "reject", "drop", "publish", "set"))
+    ap.add_argument("args", nargs="*", help="write: [ID]; approve, reject, drop: ID; set: ID STATUS")
     ap.add_argument("--dry", action="store_true", help="cheap model; store nothing, print the result")
-    ap.add_argument("--note", help="with set: a note for the writer, kept on the topic")
+    ap.add_argument("--note", help="with reject (required) or set: guidance for the writer, kept on the topic")
     ap.add_argument("--version", action="version", version=f"help-next {VERSION}")
     args = ap.parse_args(argv)
 
@@ -520,7 +695,32 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
     topics = load_topics(state)
-    if args.action == "list":
+    if cfg.get("site") and sync_published(cfg, topics):
+        save_topics(state, topics)
+    if args.action in ("approve", "reject", "drop"):
+        if len(args.args) != 1:
+            raise SystemExit(f"help-next: {args.action} needs one topic ID")
+        topic = find_topic(topics, args.args[0])
+        if args.action == "approve":
+            approve(cfg, topic)
+            topic["status"] = "approved"
+        else:
+            if args.action == "reject" and not args.note:
+                raise SystemExit("help-next: reject needs --note with what the writer should change")
+            if topic["status"] in ("in-pr", "published"):
+                raise SystemExit(f"help-next: {topic['id']} is {topic['status']}; change the site by hand")
+            if cfg.get("site"):
+                site_commit(cfg, {topic["id"]: None}, f"Remove help draft: {topic['title']}")
+            # Rejected: rewritten next with the owner's note. Dropped: never written or proposed again.
+            topic["status"] = "proposed" if args.action == "reject" else "rejected"
+            if args.note:
+                topic["owner_notes"] = args.note
+        save_topics(state, topics)
+        append_ledger(state, {"at": now_iso(), "action": args.action, "topic": topic["id"], "note": args.note})
+        print(f"{topic['id']}: {topic['status']}")
+    elif args.action == "publish":
+        publish(cfg, state, topics)
+    elif args.action == "list":
         print_topics(topics)
     elif args.action == "plan":
         do_plan(cfg, state, topics, args.dry)

@@ -33,6 +33,7 @@ End your reply with exactly one fenced `json` block in this shape, and nothing a
   {"id": "log-a-session",
    "title": "Log a session and its lap times",
    "kind": "flow",
+   "section": "getting-started",
    "impact": 5,
    "why": "One sentence: who needs this and why the UI alone isn't enough.",
    "entry_points": ["App/Views/Sessions/EditSessionView.swift:42"],
@@ -40,5 +41,6 @@ End your reply with exactly one fenced `json` block in this shape, and nothing a
 ]}
 ```
 
-- `id`: lowercase words joined by hyphens.
+- `id`: lowercase words joined by hyphens. It becomes the article's permanent URL, so describe the task, not the screen.
+- `section`: one of the section ids the request lists; leave it out when the request lists none.
 - `questions`: the 2-6 questions the article must answer.

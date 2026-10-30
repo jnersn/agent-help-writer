@@ -160,5 +160,108 @@ class EndToEndTests(unittest.TestCase):
         self.assertFalse((self.plan_dir / "state" / "ledger.jsonl").exists())
 
 
+class SiteTests(EndToEndTests):
+    """Drafts on a branch in a worktree of the site repository, approval and publishing by PR."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(self.tmp.name)
+        self.origin, self.site, self.drafts = root / "origin.git", root / "site", root / "site-drafts"
+        git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+        git("init", "-q", "--bare", "-b", "main", str(self.origin))
+        git("clone", "-q", str(self.origin), str(self.site))
+        (self.site / "web/content/help/en").mkdir(parents=True)
+        (self.site / "web/content/help/en/.gitkeep").write_text("")
+        git("add", ".", cwd=self.site)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "site", cwd=self.site)
+        git("push", "-q", "origin", "HEAD:main", cwd=self.site)
+        git("config", "user.name", "t", cwd=self.site)
+        git("config", "user.email", "t@t", cwd=self.site)
+        self.gh_log = root / "gh.log"
+        os.environ["FAKE_GH_LOG"] = str(self.gh_log)
+        os.environ.pop("FAKE_PR_STATE", None)
+        self.plan["sections"] = [{"id": "getting-started", "title": "Getting started"}]
+        self.plan["site"] = {
+            "repo": str(self.site), "worktree": str(self.drafts), "branch": "help/demo", "base": "origin/main",
+            "content_dir": "web/content/help/en", "github_repo": "example/site", "pr_title": "Publish Demo help",
+            "pr_footer": "Refs example/app#8", "build_command": ["sh", "-c", "echo built > web/sitemap.txt"],
+            "gh": [sys.executable, str(HERE / "fake_gh.py")],
+        }
+        self.write_plan()
+
+    def draft(self, topic_id):
+        return (self.drafts / "web/content/help/en" / f"{topic_id}.md").read_text()
+
+    def site_git(self, *args):
+        return subprocess.run(["git", "-C", str(self.site), *args], check=True, capture_output=True, text=True).stdout
+
+    def test_a_written_article_lands_on_the_drafts_branch_as_a_draft(self):
+        self.help_next("next")
+        text = self.draft("log-a-session")
+        self.assertTrue(text.startswith("---\ntitle: 'Log a session'\nsummary: 'Record a session: track, laps.'\n"))
+        self.assertIn("section: getting-started\ncontentType: how-to\nstatus: draft\n", text)
+        self.assertNotIn("App/A.swift", text)  # code sources stay in the state directory
+        self.assertIn("Help draft: Log a session (pass after 1 round(s))", self.site_git("log", "--format=%s", "help/demo"))
+
+    def test_approve_then_publish_opens_one_pr_and_a_merge_marks_it_published(self):
+        self.help_next("next")
+        self.help_next("approve", "log-a-session")
+        self.assertIn("status: published", self.draft("log-a-session"))
+        self.assertEqual(self.topics()["log-a-session"]["status"], "approved")
+        self.help_next("publish")
+        t = self.topics()["log-a-session"]
+        self.assertEqual((t["status"], t["pr"]), ("in-pr", "https://github.com/example/site/pull/7"))
+        branch = [b for b in self.site_git("ls-remote", "--heads", "origin").split() if "publish" in b][0]
+        files = self.site_git("ls-tree", "-r", "--name-only", branch.replace("refs/heads/", "origin/"))
+        self.assertIn("web/content/help/en/log-a-session.md", files)
+        self.assertIn("web/sitemap.txt", files)  # the build command ran before the commit
+        self.assertNotIn("node_modules", files)
+        self.assertIn("Refs example/app#8", self.gh_log.read_text())
+        os.environ["FAKE_PR_STATE"] = "MERGED"
+        self.help_next("list")
+        self.assertEqual(self.topics()["log-a-session"]["status"], "published")
+
+    def test_publish_with_nothing_approved_does_nothing(self):
+        self.help_next("next")
+        self.help_next("publish")
+        self.assertFalse(self.gh_log.exists())
+
+    def test_reject_removes_the_draft_and_sends_the_topic_back_with_the_note(self):
+        self.help_next("next")
+        with self.assertRaises(SystemExit):
+            self.help_next("reject", "log-a-session")  # a note is required
+        self.help_next("reject", "log-a-session", "--note", "Mention the Pro badge")
+        t = self.topics()["log-a-session"]
+        self.assertEqual((t["status"], t["owner_notes"]), ("proposed", "Mention the Pro badge"))
+        self.assertFalse((self.drafts / "web/content/help/en/log-a-session.md").exists())
+        self.assertIn("Notes from the owner:\nMention the Pro badge", hn.topic_md(t))  # what the writer reads
+        self.help_next("write", "log-a-session")
+        self.assertTrue((self.drafts / "web/content/help/en/log-a-session.md").exists())
+
+    def test_drop_retires_the_topic(self):
+        self.help_next("next")
+        self.help_next("drop", "log-a-session")
+        self.assertEqual(self.topics()["log-a-session"]["status"], "rejected")
+        self.assertFalse((self.drafts / "web/content/help/en/log-a-session.md").exists())
+
+    def test_a_busy_drafts_worktree_keeps_the_article_for_approve(self):
+        self.help_next("next")
+        (self.drafts / "web/content/help/en/.gitkeep").write_text("owner editing")
+        self.help_next("write", "restore-purchases")  # the site refuses, the article is still stored
+        self.assertEqual(self.topics()["restore-purchases"]["status"], "written")
+        (self.drafts / "web/content/help/en/.gitkeep").write_text("")
+        self.help_next("approve", "restore-purchases")
+        self.assertIn("status: published", self.draft("restore-purchases"))
+
+    def test_main_is_merged_into_the_drafts_branch(self):
+        self.help_next("next")
+        (self.site / "README.md").write_text("new on main\n")
+        self.site_git("add", "README.md")
+        self.site_git("commit", "-qm", "main moves on")
+        self.site_git("push", "-q", "origin", "HEAD:main")
+        self.help_next("approve", "log-a-session")
+        self.assertEqual((self.drafts / "README.md").read_text(), "new on main\n")
+
+
 if __name__ == "__main__":
     unittest.main()
