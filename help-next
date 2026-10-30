@@ -264,6 +264,8 @@ class Runner:
 def prepare_worktree(cfg: Dict[str, Any], state: Path) -> Tuple[Path, str]:
     """A detached checkout of the app at the configured ref, the agents' working directory."""
     repo, wt = plan_path(cfg, cfg["repo"]), state / "worktree"
+    if cfg.get("fetch"):
+        git(repo, "fetch", "-q", cfg.get("remote", "origin"))
     head = git(repo, "rev-parse", cfg.get("ref", "HEAD")).strip()
     if not wt.exists():
         git(repo, "worktree", "add", "-q", "--detach", str(wt), head)

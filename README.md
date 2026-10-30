@@ -73,7 +73,7 @@ help-next example-app next            # scheduled: plan when fewer than min_wait
 | Plan key | Meaning |
 |---|---|
 | `name`, `app` | Short id (for the state directory) and the app's display name |
-| `repo`, `ref` | The app's git repository and the ref to read (default `HEAD`) |
+| `repo`, `ref`, `fetch` | The app's git repository, the ref to read (default `HEAD`), and whether to fetch `remote` (default `origin`) first, for a ref such as `origin/main` |
 | `audience`, `site`, `style` | Passed to every agent: who reads the articles, where they appear, house style |
 | `output_dir` | Where finished articles go, as `<id>.md` |
 | `state_dir` | `topics.json`, `ledger.jsonl`, `runs/` and the app checkout (default `~/.local/state/agent-help-writer/<name>`) |
