@@ -13,6 +13,8 @@ loader = importlib.machinery.SourceFileLoader("help_next", str(HERE.parent / "he
 spec = importlib.util.spec_from_loader("help_next", loader)
 hn = importlib.util.module_from_spec(spec)
 loader.exec_module(hn)
+# Site locks go to STATE_HOME: keep them out of the real one.
+hn.STATE_HOME = Path(tempfile.mkdtemp(prefix="help-next-state-"))
 
 
 class ParsingTests(unittest.TestCase):
