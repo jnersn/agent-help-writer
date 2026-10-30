@@ -1,0 +1,164 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("help_next", str(HERE.parent / "help-next"))
+spec = importlib.util.spec_from_loader("help_next", loader)
+hn = importlib.util.module_from_spec(spec)
+loader.exec_module(hn)
+
+
+class ParsingTests(unittest.TestCase):
+    def test_article_with_front_matter_and_notes(self):
+        meta, body, notes = hn.parse_article(
+            "Intro\n=== ARTICLE ===\n---\ntitle: Add laps\nsummary: 'Record laps.'\nsources:\n  - A.swift:1\n---\n"
+            "1. Tap **Add**.\n=== END ===\nKept step 2.")
+        self.assertEqual(meta, {"title": "Add laps", "summary": "Record laps.", "sources": ["A.swift:1"]})
+        self.assertEqual(body, "1. Tap **Add**.")
+        self.assertEqual(notes, "Kept step 2.")
+
+    def test_article_without_sources_is_unusable(self):
+        meta, _, reason = hn.parse_article("=== ARTICLE ===\n---\ntitle: T\nsummary: S\n---\nBody\n=== END ===\n")
+        self.assertIsNone(meta)
+        self.assertIn("sources", reason)
+
+    def test_reply_without_markers_is_unusable(self):
+        meta, _, reason = hn.parse_article("just prose")
+        self.assertIsNone(meta)
+        self.assertIn("=== ARTICLE ===", reason)
+
+    def test_a_pass_with_blocking_findings_counts_as_revise(self):
+        reply = '```json\n{"verdict": "pass", "findings": [{"severity": "blocking", "problem": "x"}]}\n```'
+        self.assertEqual(hn.review_verdict(reply)[0], "revise")
+        reply = '```json\n{"verdict": "pass", "findings": [{"severity": "minor", "problem": "x"}]}\n```'
+        self.assertEqual(hn.review_verdict(reply)[0], "pass")
+
+    def test_reviewer_without_json_fails(self):
+        with self.assertRaises(hn.AgentFailed):
+            hn.review_verdict("Looks fine to me.")
+
+    def test_last_json_block_wins(self):
+        self.assertEqual(hn.last_json_block('```json\n{"a": 1}\n```\n```json\n{"a": 2}\n```'), {"a": 2})
+
+    def test_merge_skips_known_and_invalid_topics_and_clamps_impact(self):
+        topics = [{"id": "known", "status": "rejected"}]
+        added = hn.merge_topics(topics, [{"id": "known", "title": "Again"}, {"id": "No Spaces", "title": "x"},
+                                         {"id": "new-one", "title": "New", "impact": 9, "kind": "odd"}], "abc")
+        self.assertEqual([t["id"] for t in added], ["new-one"])
+        self.assertEqual((added[0]["impact"], added[0]["kind"], added[0]["status"]), (5, "flow", "proposed"))
+
+    def test_next_topic_is_highest_impact_then_oldest(self):
+        topics = [{"id": "a", "status": "proposed", "impact": 3, "proposed_at": "1"},
+                  {"id": "b", "status": "proposed", "impact": 4, "proposed_at": "3"},
+                  {"id": "c", "status": "proposed", "impact": 4, "proposed_at": "2"},
+                  {"id": "d", "status": "written", "impact": 5, "proposed_at": "0"}]
+        self.assertEqual(hn.next_topic(topics)["id"], "c")
+
+
+class EndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.repo, self.plan_dir, self.log = root / "app", root / "plan", root / "calls.log"
+        self.repo.mkdir()
+        (self.repo / "README.md").write_text("app\n")
+        for cmd in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]):
+            subprocess.run(["git", "-C", str(self.repo), *cmd], check=True)
+        self.plan_dir.mkdir()
+        self.plan = {
+            "name": "demo", "app": "Demo", "repo": str(self.repo), "output_dir": "articles", "state_dir": "state",
+            "audience": "Drivers.", "max_rounds": 3,
+            "agents": [{"label": "fake", "output": "text", "command": [sys.executable, str(HERE / "fake_agent.py"), "{prompt}"]}],
+        }
+        self.write_plan()
+        os.environ["FAKE_LOG"] = str(self.log)
+        for k in ("FAKE_REVIEWS", "FAKE_WRITER"):
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "prune"])
+        self.tmp.cleanup()
+
+    def write_plan(self):
+        (self.plan_dir / "help-plan.json").write_text(json.dumps(self.plan))
+
+    def help_next(self, *args):
+        self.assertEqual(hn.main([str(self.plan_dir), *args]), 0)
+
+    def topics(self):
+        return {t["id"]: t for t in hn.load_topics(self.plan_dir / "state")}
+
+    def calls(self):
+        return self.log.read_text().splitlines()
+
+    def test_plan_then_write_passing_on_the_second_round(self):
+        self.help_next("plan")
+        self.assertEqual(set(self.topics()), {"log-a-session", "restore-purchases"})
+        os.environ["FAKE_REVIEWS"] = "revise,pass"
+        self.help_next("write")
+        t = self.topics()["log-a-session"]
+        self.assertEqual((t["status"], t["rounds"]), ("written", 2))
+        article = (self.plan_dir / "articles" / "log-a-session.md").read_text()
+        self.assertIn('title: "Log a session"', article)
+        self.assertIn('  - "App/B.swift:2"', article)
+        self.assertIn("review: pass after 2 round(s)", article)
+        self.assertTrue(article.rstrip().endswith("Open **Sessions** and tap **+**."))
+        roles = [c.split()[0] for c in self.calls()]
+        self.assertEqual(roles, ["planner", "writer", "reviewer", "writer", "reviewer"])
+        # The revising writer sees its draft and the review; the second reviewer also sees the writer's notes.
+        self.assertIn("draft.md review.md", self.calls()[3])
+        self.assertIn("notes.md", self.calls()[4])
+        ledger = [json.loads(l) for l in (self.plan_dir / "state" / "ledger.jsonl").read_text().splitlines()]
+        self.assertEqual([e["action"] for e in ledger], ["plan", "write"])
+
+    def test_rounds_run_out_and_the_draft_needs_review(self):
+        self.help_next("plan")
+        os.environ["FAKE_REVIEWS"] = "revise"
+        self.help_next("write", "restore-purchases")
+        t = self.topics()["restore-purchases"]
+        self.assertEqual((t["status"], t["rounds"], t["open_findings"]), ("needs-review", 3, 1))
+        self.assertIn("review: revise after 3 round(s)", (self.plan_dir / "articles" / "restore-purchases.md").read_text())
+
+    def test_an_unusable_draft_goes_back_to_the_writer_without_a_review(self):
+        self.help_next("plan")
+        os.environ["FAKE_WRITER"] = "bad"
+        self.help_next("write")
+        roles = [c.split()[0] for c in self.calls()]
+        self.assertEqual(roles, ["planner", "writer", "writer", "reviewer"])
+        self.assertEqual(self.topics()["log-a-session"]["rounds"], 2)
+
+    def test_next_plans_only_when_few_topics_wait(self):
+        self.plan["min_waiting"] = 1
+        self.write_plan()
+        self.help_next("next")  # nothing waits: plans two topics, writes one
+        self.help_next("next")  # one still waits: writes it without planning
+        self.assertEqual([c.split()[0] for c in self.calls()].count("planner"), 1)
+        self.help_next("next")  # none waits: plans again (the fake proposes only known ids) and finds nothing to write
+        self.assertEqual([c.split()[0] for c in self.calls()].count("planner"), 2)
+        self.assertEqual({t["status"] for t in self.topics().values()}, {"written"})
+
+    def test_rejected_topics_are_skipped_and_not_proposed_again(self):
+        self.help_next("plan")
+        self.help_next("set", "log-a-session", "rejected", "--note", "covered on the features page")
+        self.help_next("plan")
+        self.assertEqual(self.topics()["log-a-session"]["status"], "rejected")
+        self.assertEqual(self.topics()["log-a-session"]["owner_notes"], "covered on the features page")
+        self.help_next("write")
+        self.assertEqual(self.topics()["restore-purchases"]["status"], "written")
+
+    def test_dry_run_stores_nothing(self):
+        self.help_next("next", "--dry")
+        self.assertEqual(self.topics(), {})
+        self.assertFalse((self.plan_dir / "articles").exists())
+        self.assertFalse((self.plan_dir / "state" / "ledger.jsonl").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

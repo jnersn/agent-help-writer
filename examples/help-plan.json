@@ -1,0 +1,21 @@
+{
+  "$comment": "How help-next plans and writes help articles for one app. Paths may use ~ or be relative to this file.",
+  "name": "example-app",
+  "app": "Example",
+  "repo": "~/src/example-app",
+  "ref": "HEAD",
+  "audience": "People who use the Example iPhone app; most are new to it and read the help on their phone.",
+  "site": "example.app, a small product site; help articles appear under /help, each on its own page.",
+  "style": "British English. Short sentences. Bold for controls.",
+  "output_dir": "~/src/example-site/content/help",
+  "state_dir": "~/.local/state/agent-help-writer/example-app",
+  "propose": 5,
+  "min_waiting": 2,
+  "max_rounds": 3,
+  "model": "claude-opus-5-5",
+  "effort": "medium",
+  "dry_model": "claude-haiku-5-5",
+  "dry_effort": "low",
+  "issues_command": ["gh", "issue", "list", "-R", "example/example-app", "--state", "all", "--limit", "60",
+                     "--json", "number,state,title", "--template", "{{range .}}#{{.number}} [{{.state}}] {{.title}}\n{{end}}"]
+}

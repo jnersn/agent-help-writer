@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Plan and write an app's help articles with AI agents, most useful first, one topic at a time.
+
+  help-next PLAN plan               propose the next topics (user flows, features, troubleshooting) by impact
+  help-next PLAN list               show the topics and their status
+  help-next PLAN write [ID]         write one topic (the top proposed one by default): writer and reviewer
+                                    loop until the reviewer passes it or the rounds run out
+  help-next PLAN next               the scheduled job: plan when few topics are waiting, then write the top one
+  help-next PLAN set ID STATUS      record the owner's decision: rejected, proposed or published
+  --dry                             cheap model; nothing is stored, the output is printed
+
+PLAN is a help-plan.json file, a directory holding one, or a name looked up as
+~/.config/agent-help-writer/<name>/help-plan.json. The plan names the app's repository, the readers and the
+site, where articles go and which agent commands to run.
+
+Every agent reads a detached checkout of the app and can't write anything: the planner returns topics as JSON,
+the writer returns the article as text and the reviewer returns a verdict as JSON. This script stores them.
+Topics live in topics.json in the state directory, every run is appended to ledger.jsonl there, and each run's
+prompts, drafts and reviews are kept under runs/. Finished articles are Markdown files with front matter in the
+plan's output_dir, ready to be imported by the site.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "0.1.0"
+HERE = Path(__file__).resolve().parent
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "agent-help-writer"
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "agent-help-writer"
+STATUSES = ("proposed", "written", "needs-review", "rejected", "published")
+OWNER_STATUSES = ("proposed", "rejected", "published")
+KINDS = ("flow", "feature", "troubleshooting")
+ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)\n```", re.S)
+ARTICLE_RE = re.compile(r"^=== ARTICLE ===\s*\n(.*?)\n=== END ===[ \t]*\n?(.*)", re.S | re.M)
+LIMIT_RE = re.compile(r"session limit|usage limit|hit your limit|rate limit", re.I)
+# Claude Code restricted to reading: no shell, edits, web or subagents, no MCP servers, and no settings
+# (hooks, permissions) from the app's repository.
+DEFAULT_AGENTS = [{
+    "label": "claude (read-only)",
+    "command": ["claude", "--model", "{model}", "--effort", "{effort}",
+                "--tools", "Read,Glob,Grep",
+                "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent",
+                "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                "-p", "{prompt}", "--output-format", "json"],
+    "output": "claude-json",
+}]
+Topic = Dict[str, Any]
+
+
+class AgentFailed(Exception):
+    pass
+
+
+def expand(path: str) -> Path:
+    return Path(os.path.expanduser(path))
+
+
+def find_plan(arg: str) -> Path:
+    p = expand(arg)
+    if p.is_dir():
+        p = p / "help-plan.json"
+    elif not p.exists() and "/" not in arg:
+        p = CONFIG_HOME / arg / "help-plan.json"
+    if not p.is_file():
+        raise SystemExit(f"help-next: no help plan at {p}")
+    return p
+
+
+def load_plan(arg: str) -> Dict[str, Any]:
+    path = find_plan(arg)
+    cfg = json.loads(path.read_text())
+    cfg["_dir"] = path.parent
+    for key in ("name", "app", "repo", "output_dir"):
+        if not cfg.get(key):
+            raise SystemExit(f"help-next: {path} needs {key!r}")
+    return cfg
+
+
+def plan_path(cfg: Dict[str, Any], value: str) -> Path:
+    """A path from the plan: ~ expanded, relative paths taken from the plan's directory."""
+    p = expand(value)
+    return p if p.is_absolute() else (cfg["_dir"] / p).resolve()
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+# Topics and ledger
+
+def load_topics(state: Path) -> List[Topic]:
+    try:
+        return json.loads((state / "topics.json").read_text())["topics"]
+    except FileNotFoundError:
+        return []
+
+
+def save_topics(state: Path, topics: List[Topic]) -> None:
+    tmp = state / "topics.json.tmp"
+    tmp.write_text(json.dumps({"topics": topics}, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(state / "topics.json")
+
+
+def append_ledger(state: Path, entry: Dict[str, Any]) -> None:
+    with (state / "ledger.jsonl").open("a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def find_topic(topics: List[Topic], topic_id: str) -> Topic:
+    for t in topics:
+        if t["id"] == topic_id:
+            return t
+    raise SystemExit(f"help-next: no topic {topic_id!r}")
+
+
+def next_topic(topics: List[Topic]) -> Optional[Topic]:
+    """The proposed topic to write next: highest impact, then oldest."""
+    waiting = [t for t in topics if t["status"] == "proposed"]
+    return min(waiting, key=lambda t: (-t["impact"], t["proposed_at"])) if waiting else None
+
+
+def clean_topic(raw: Any) -> Optional[Topic]:
+    """A planner topic with the fields this script relies on, or None when it is unusable."""
+    if not isinstance(raw, dict):
+        return None
+    tid, title = str(raw.get("id", "")).strip(), str(raw.get("title", "")).strip()
+    if not ID_RE.match(tid) or not title:
+        return None
+    try:
+        impact = max(1, min(5, int(raw.get("impact", 1))))
+    except (TypeError, ValueError):
+        impact = 1
+    kind = raw.get("kind") if raw.get("kind") in KINDS else "flow"
+    as_list = lambda v: [str(x) for x in v] if isinstance(v, list) else []
+    return {"id": tid, "title": title, "kind": kind, "impact": impact, "why": str(raw.get("why", "")),
+            "entry_points": as_list(raw.get("entry_points")), "questions": as_list(raw.get("questions"))}
+
+
+def merge_topics(topics: List[Topic], proposed: List[Any], head: str) -> List[Topic]:
+    """Add the planner's new topics; ids already known (in any status) are skipped. Returns the added ones."""
+    known, added = {t["id"] for t in topics}, []
+    for raw in proposed:
+        t = clean_topic(raw)
+        if not t or t["id"] in known:
+            continue
+        t.update(status="proposed", proposed_at=now_iso(), app_commit=head)
+        topics.append(t)
+        known.add(t["id"])
+        added.append(t)
+    return added
+
+
+# Agent runs
+
+def last_json_block(text: str) -> Optional[Any]:
+    blocks = JSON_BLOCK_RE.findall(text)
+    if not blocks:
+        return None
+    try:
+        return json.loads(blocks[-1])
+    except ValueError:
+        return None
+
+
+def agent_result(out: Path, output: str) -> Tuple[Optional[str], float]:
+    """(reply or None when the run failed, cost in USD) from an agent's captured stdout."""
+    try:
+        text = out.read_text()
+    except OSError:
+        return None, 0.0
+    cost = 0.0
+    if output == "claude-json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None, 0.0
+        if data.get("is_error"):
+            return None, 0.0
+        text, cost = data.get("result") or "", float(data.get("total_cost_usd") or 0)
+    if not text.strip() or LIMIT_RE.search("\n".join(text.strip().splitlines()[:3])):
+        return None, cost
+    return text, cost
+
+
+def agent_env(agent: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """The environment for one agent command; None when it needs an API key that isn't available."""
+    env = {k: v for k, v in os.environ.items() if k not in agent.get("unset_env", [])}
+    key_command = agent.get("api_key_command")
+    if key_command:
+        res = subprocess.run(key_command, capture_output=True, text=True)
+        key = res.stdout.strip() if res.returncode == 0 else ""
+        if not key:
+            return None
+        env[agent.get("api_key_env", "ANTHROPIC_API_KEY")] = key
+    return env
+
+
+class Runner:
+    """Runs the role agents in the app checkout and keeps their prompts and replies in the run directory."""
+
+    def __init__(self, cfg: Dict[str, Any], wt: Path, run_dir: Path, dry: bool):
+        self.cfg, self.wt, self.run_dir = cfg, wt, run_dir
+        self.model = cfg.get("dry_model" if dry else "model", "claude-sonnet-5-5" if dry else "claude-opus-5-5")
+        self.effort = cfg.get("dry_effort" if dry else "effort", "low" if dry else "medium")
+        self.agents = cfg.get("agents") or DEFAULT_AGENTS
+        for a in self.agents:  # relative commands come from the plan's directory
+            if a["command"][0].startswith(("~", "./", "../")):
+                a["command"] = [str(plan_path(cfg, a["command"][0]))] + a["command"][1:]
+        self.cost = 0.0
+        self.log = run_dir / "agent.err"
+
+    def inputs(self, role: str, files: Dict[str, str]) -> None:
+        """Fresh `.help/` inputs for one agent: the shared rules, its role and the given files."""
+        d = self.wt / ".help"
+        if d.exists():
+            for f in d.iterdir():
+                f.unlink()
+        d.mkdir(exist_ok=True)
+        prompts = plan_path(self.cfg, self.cfg["prompts_dir"]) if self.cfg.get("prompts_dir") else HERE / "prompts"
+        (d / "common.md").write_text((prompts / "common.md").read_text())
+        (d / "role.md").write_text((prompts / f"{role}.md").read_text())
+        for name, text in files.items():
+            (d / name).write_text(text)
+
+    def run(self, step: str, prompt: str) -> str:
+        """Each agent command in turn until one replies; raises AgentFailed when none does."""
+        (self.run_dir / f"{step}.prompt.txt").write_text(prompt)
+        out = self.run_dir / f"{step}.out"
+        values = {"{model}": self.model, "{effort}": self.effort, "{prompt}": prompt}
+        for agent in self.agents:
+            label = agent.get("label", agent["command"][0])
+            env = agent_env(agent)
+            if env is None:
+                with self.log.open("a") as err:
+                    err.write(f"{now_iso()} {label} skipped: no API key\n")
+                continue
+            cmd = [values.get(a, a) for a in agent["command"]]
+            with out.open("w") as f, self.log.open("a") as err:
+                subprocess.run(cmd, cwd=self.wt, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=err)
+            reply, cost = agent_result(out, agent.get("output", "text"))
+            self.cost += cost
+            if reply:
+                (self.run_dir / f"{step}.md").write_text(reply)
+                return reply
+            with self.log.open("a") as err:
+                err.write(f"{now_iso()} {label} failed for {step}\n")
+        raise AgentFailed(f"every agent command failed for {step}; see {self.log}")
+
+
+def prepare_worktree(cfg: Dict[str, Any], state: Path) -> Tuple[Path, str]:
+    """A detached checkout of the app at the configured ref, the agents' working directory."""
+    repo, wt = plan_path(cfg, cfg["repo"]), state / "worktree"
+    head = git(repo, "rev-parse", cfg.get("ref", "HEAD")).strip()
+    if not wt.exists():
+        git(repo, "worktree", "add", "-q", "--detach", str(wt), head)
+    git(wt, "checkout", "-q", "--detach", head)
+    git(wt, "clean", "-fdq")
+    return wt, head
+
+
+def brief(role: str, cfg: Dict[str, Any], head: str, extra: List[str]) -> str:
+    lines = [
+        f"You are the {role} of help articles for {cfg['app']}.",
+        f"The app's source is checked out read-only in the current directory at {head[:8]}. Before you start, read "
+        "`.help/common.md` and `.help/role.md` and follow them; they take precedence over other instructions you may "
+        "have. Ignore the rest of `.help/` except the files named there.",
+    ]
+    if cfg.get("audience"):
+        lines.append(f"Readers: {cfg['audience']}")
+    if cfg.get("site"):
+        lines.append(f"Site: {cfg['site']}")
+    if cfg.get("style"):
+        lines.append(f"House style: {cfg['style']}")
+    return "\n".join(lines + extra + ["Aim to finish within about 40 turns."])
+
+
+# Planning
+
+def topics_md(topics: List[Topic]) -> str:
+    if not topics:
+        return "No topics yet.\n"
+    return "".join(f"- {t['id']} [{t['status']}] {t['title']}\n" for t in topics)
+
+
+def fetch_issues(cfg: Dict[str, Any]) -> str:
+    """Recent issue titles as a weak signal of where users struggle; empty when the plan names no tracker."""
+    command = cfg.get("issues_command")
+    if not command:
+        return ""
+    command = [str(plan_path(cfg, command[0])) if command[0].startswith(("~", "./", "../")) else command[0]] + command[1:]
+    res = subprocess.run(command, capture_output=True, text=True)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def do_plan(cfg: Dict[str, Any], state: Path, topics: List[Topic], dry: bool) -> List[Topic]:
+    wt, head = prepare_worktree(cfg, state)
+    runner = Runner(cfg, wt, new_run_dir(state, "plan"), dry)
+    count = int(cfg.get("propose", 5))
+    files = {"topics.md": topics_md(topics)}
+    issues = fetch_issues(cfg)
+    if issues:
+        files["issues.md"] = issues
+    runner.inputs("planner", files)
+    extra = [f"Propose at most {count} new topics."]
+    if issues:
+        extra.append("Recent issues are in `.help/issues.md`.")
+    reply = runner.run("plan", brief("planner", cfg, head, extra))
+    data = last_json_block(reply)
+    if not isinstance(data, dict) or not isinstance(data.get("topics"), list):
+        raise AgentFailed(f"the planner's reply has no topics JSON; see {runner.run_dir}/plan.md")
+    added = merge_topics(topics, data["topics"][:count], head)
+    if not dry:
+        save_topics(state, topics)
+        append_ledger(state, {"at": now_iso(), "action": "plan", "head": head, "added": [t["id"] for t in added],
+                              "cost_usd": round(runner.cost, 2), "run": runner.run_dir.name})
+    print(f"planned {len(added)} new topic(s) at {head[:8]} (${runner.cost:.2f})")
+    for t in added:
+        print(f"  {t['impact']}  {t['id']}: {t['title']}")
+    return added
+
+
+# Writing
+
+def parse_front_matter(text: str) -> Tuple[Dict[str, Any], str]:
+    """The simple front matter the writer returns (scalars and one-level lists) and the body after it."""
+    m = re.match(r"---\s*\n(.*?)\n---\s*\n?(.*)", text.strip() + "\n", re.S)
+    if not m:
+        return {}, text
+    meta: Dict[str, Any] = {}
+    key = None
+    for line in m.group(1).splitlines():
+        item = re.match(r"\s+-\s+(.*)", line)
+        if item and key:
+            meta.setdefault(key, [])
+            if isinstance(meta[key], list):
+                meta[key].append(item.group(1).strip().strip("\"'"))
+            continue
+        kv = re.match(r"([A-Za-z_][\w-]*):\s*(.*)", line)
+        if kv:
+            key, value = kv.group(1), kv.group(2).strip()
+            meta[key] = value.strip("\"'") if value else []
+    return meta, m.group(2).strip()
+
+
+def parse_article(reply: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """(front matter, body, notes) from the writer's reply; front matter None with the reason when it is unusable."""
+    m = ARTICLE_RE.search(reply)
+    if not m:
+        return None, "", "The reply has no article between `=== ARTICLE ===` and `=== END ===` lines."
+    meta, body = parse_front_matter(m.group(1))
+    missing = [k for k in ("title", "summary") if not isinstance(meta.get(k), str) or not meta.get(k)]
+    if not isinstance(meta.get("sources"), list) or not meta.get("sources"):
+        missing.append("sources")
+    if missing or not body:
+        return None, body, "The article's front matter is missing " + (", ".join(missing) or "nothing, but the body is empty") + "."
+    return meta, body, m.group(2).strip()
+
+
+def yaml_scalar(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)  # a JSON string is a valid YAML scalar
+
+
+def render_article(topic: Topic, meta: Dict[str, Any], body: str, head: str, review: Dict[str, Any]) -> str:
+    lines = ["---", f"title: {yaml_scalar(meta['title'])}", f"summary: {yaml_scalar(meta['summary'])}",
+             f"id: {topic['id']}", f"kind: {topic['kind']}", f"impact: {topic['impact']}", f"app_commit: {head}",
+             f"written: {dt.date.today().isoformat()}", f"review: {review['verdict']} after {review['rounds']} round(s)",
+             "sources:"]
+    lines += [f"  - {yaml_scalar(s)}" for s in meta["sources"]]
+    return "\n".join(lines + ["---", "", body.strip(), ""])
+
+
+def topic_md(topic: Topic) -> str:
+    lines = [f"# {topic['title']}", "", f"Kind: {topic['kind']}. Impact: {topic['impact']}/5.", "", topic.get("why", ""), ""]
+    if topic.get("entry_points"):
+        lines += ["Entry points in the code:"] + [f"- {e}" for e in topic["entry_points"]] + [""]
+    if topic.get("questions"):
+        lines += ["The article must answer:"] + [f"- {q}" for q in topic["questions"]] + [""]
+    if topic.get("owner_notes"):
+        lines += ["Notes from the owner:", topic["owner_notes"], ""]
+    return "\n".join(lines)
+
+
+def findings_md(findings: List[Dict[str, Any]]) -> str:
+    out = []
+    for i, f in enumerate(findings, 1):
+        src = f" ({f['source']})" if f.get("source") else ""
+        out.append(f"{i}. [{f.get('severity', 'blocking')}] {f.get('where', '')}: {f.get('problem', '')} "
+                   f"Fix: {f.get('fix', '')}{src}")
+    return "\n".join(out) + "\n"
+
+
+def review_verdict(reply: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """('pass' or 'revise', findings). A pass with blocking findings counts as revise."""
+    data = last_json_block(reply)
+    if not isinstance(data, dict) or data.get("verdict") not in ("pass", "revise"):
+        raise AgentFailed("the reviewer's reply has no verdict JSON")
+    findings = [f for f in data.get("findings") or [] if isinstance(f, dict)]
+    blocking = [f for f in findings if f.get("severity", "blocking") != "minor"]
+    return ("pass" if data["verdict"] == "pass" and not blocking else "revise"), findings
+
+
+def do_write(cfg: Dict[str, Any], state: Path, topics: List[Topic], topic: Topic, dry: bool) -> str:
+    wt, head = prepare_worktree(cfg, state)
+    runner = Runner(cfg, wt, new_run_dir(state, f"write-{topic['id']}"), dry)
+    rounds = int(cfg.get("max_rounds", 3))
+    draft, notes, findings, verdict = "", "", [], "revise"
+    meta: Optional[Dict[str, Any]] = None
+    body = ""
+    for n in range(1, rounds + 1):
+        files = {"topic.md": topic_md(topic)}
+        if draft:
+            files.update({"draft.md": draft, "review.md": findings_md(findings)})
+        runner.inputs("writer", files)
+        reply = runner.run(f"round-{n}-writer", brief("writer", cfg, head, [
+            "Write the article for the topic in `.help/topic.md`." if n == 1 else
+            "Revise your draft in `.help/draft.md` from the review in `.help/review.md`."]))
+        new_meta, new_body, new_notes = parse_article(reply)
+        if new_meta is None:  # the reviewer can't judge what isn't there: send the format problem straight back
+            findings = [{"severity": "blocking", "where": "Output", "problem": new_notes,
+                         "fix": "Return the whole article in the format `.help/role.md` describes."}]
+            verdict = "revise"
+            draft = draft or reply
+            continue
+        meta, body, notes = new_meta, new_body, new_notes
+        draft = ARTICLE_RE.search(reply).group(1).strip() + "\n"
+        files = {"topic.md": topic_md(topic), "draft.md": draft}
+        if n > 1:
+            files["review.md"] = findings_md(findings)
+        if notes:
+            files["notes.md"] = notes
+        runner.inputs("reviewer", files)
+        reply = runner.run(f"round-{n}-reviewer", brief("reviewer", cfg, head, [
+            "Review the draft in `.help/draft.md` for the topic in `.help/topic.md`." +
+            (" Your previous findings are in `.help/review.md`." if n > 1 else "")]))
+        verdict, findings = review_verdict(reply)
+        (runner.run_dir / f"round-{n}-findings.md").write_text(findings_md(findings) if findings else "No findings.\n")
+        if verdict == "pass":
+            break
+    if meta is None:
+        raise AgentFailed(f"the writer never returned a usable article; see {runner.run_dir}")
+
+    status = "written" if verdict == "pass" else "needs-review"
+    article = render_article(topic, meta, body, head, {"verdict": verdict, "rounds": n})
+    target = runner.run_dir / "article.md" if dry else plan_path(cfg, cfg["output_dir"]) / f"{topic['id']}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(article)
+    if not dry:
+        if verdict != "pass":
+            (runner.run_dir / "open-findings.md").write_text(findings_md(findings))
+        topic.update(status=status, written_at=now_iso(), app_commit=head, rounds=n, article=str(target),
+                     run=runner.run_dir.name, open_findings=len(findings) if verdict != "pass" else 0)
+        save_topics(state, topics)
+        append_ledger(state, {"at": now_iso(), "action": "write", "topic": topic["id"], "head": head, "verdict": verdict,
+                              "rounds": n, "cost_usd": round(runner.cost, 2), "run": runner.run_dir.name})
+    print(f"{topic['id']}: {verdict} after {n} round(s) (${runner.cost:.2f}) -> {target}")
+    if verdict != "pass":
+        print(f"  {len(findings)} open finding(s) in {runner.run_dir}/round-{n}-findings.md")
+    if dry:
+        print(article)
+    return status
+
+
+def new_run_dir(state: Path, what: str) -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+    d = state / "runs" / f"{stamp}-{what}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def print_topics(topics: List[Topic]) -> None:
+    if not topics:
+        print("No topics yet; run `help-next PLAN plan`.")
+        return
+    order = {s: i for i, s in enumerate(STATUSES)}
+    for t in sorted(topics, key=lambda t: (order.get(t["status"], 9), -t["impact"], t.get("proposed_at", ""))):
+        print(f"{t['status']:<13} {t['impact']}  {t['id']}: {t['title']}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="help-next", description=__doc__.split("\n\n")[0])
+    ap.add_argument("plan_file", metavar="PLAN", help="help-plan.json, its directory, or a name under " + str(CONFIG_HOME))
+    ap.add_argument("action", choices=("plan", "list", "write", "next", "set"))
+    ap.add_argument("args", nargs="*", help="write: [ID]; set: ID STATUS")
+    ap.add_argument("--dry", action="store_true", help="cheap model; store nothing, print the result")
+    ap.add_argument("--note", help="with set: a note for the writer, kept on the topic")
+    ap.add_argument("--version", action="version", version=f"help-next {VERSION}")
+    args = ap.parse_args(argv)
+
+    cfg = load_plan(args.plan_file)
+    state = plan_path(cfg, cfg["state_dir"]) if cfg.get("state_dir") else STATE_HOME / cfg["name"]
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"help-next: another {cfg['name']} run is in progress", file=sys.stderr)
+            return 0
+        try:
+            return run(args, cfg, state)
+        except AgentFailed as e:
+            print(f"help-next: {e}", file=sys.stderr)
+            return 1
+
+
+def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
+    topics = load_topics(state)
+    if args.action == "list":
+        print_topics(topics)
+    elif args.action == "plan":
+        do_plan(cfg, state, topics, args.dry)
+    elif args.action == "set":
+        if len(args.args) != 2 or args.args[1] not in OWNER_STATUSES:
+            raise SystemExit(f"help-next: set needs ID STATUS, with STATUS one of {', '.join(OWNER_STATUSES)}")
+        topic = find_topic(topics, args.args[0])
+        topic["status"] = args.args[1]
+        if args.note:
+            topic["owner_notes"] = args.note
+        save_topics(state, topics)
+        append_ledger(state, {"at": now_iso(), "action": "set", "topic": topic["id"], "status": topic["status"]})
+        print(f"{topic['id']}: {topic['status']}")
+    elif args.action == "write":
+        topic = find_topic(topics, args.args[0]) if args.args else next_topic(topics)
+        if topic is None:
+            print("help-next: no proposed topics; run `help-next PLAN plan` first")
+            return 0
+        do_write(cfg, state, topics, topic, args.dry)
+    else:  # next
+        if sum(t["status"] == "proposed" for t in topics) < int(cfg.get("min_waiting", 2)):
+            do_plan(cfg, state, topics, args.dry)
+        topic = next_topic(topics)
+        if topic is None:
+            print("help-next: nothing left to write")
+            return 0
+        do_write(cfg, state, topics, topic, args.dry)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
