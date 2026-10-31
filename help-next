@@ -622,7 +622,11 @@ def publish(cfg: Dict[str, Any], state: Path, topics: List[Topic]) -> None:
             target.write_text(site_file(cfg, drafts, t["id"]).read_text())
         if site.get("build_command"):  # regenerates the committed outputs, such as the sitemap
             subprocess.run(site["build_command"], cwd=pub, check=True, stdout=subprocess.DEVNULL)
-        git(pub, "add", "-A", "--", *[f":!{name}" for name in site.get("shared", ["node_modules"])])
+        # The shared links stay out of the commit. Git refuses an exclude that names an ignored path,
+        # so only the links the site does not already ignore are excluded.
+        shared = [name for name in site.get("shared", ["node_modules"])
+                  if subprocess.run(["git", "-C", str(pub), "check-ignore", "-q", name]).returncode != 0]
+        git(pub, "add", "-A", "--", ".", *[f":!{name}" for name in shared])
         titles = [t["title"] for t in ready]
         git(pub, "commit", "-q", "-m", f"{site.get('pr_title', 'Publish help articles')}: " + ", ".join(titles))
         git(pub, "push", "-q", "-u", site.get("remote", "origin"), branch)
