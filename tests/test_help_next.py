@@ -64,6 +64,42 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(hn.next_topic(topics)["id"], "c")
 
 
+class UsageRecorderTests(unittest.TestCase):
+    def test_each_claude_json_attempt_is_recorded_with_its_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            calls = d / "calls.jsonl"
+            (d / "recorder.py").write_text(
+                f"import json\nLOG = {str(calls)!r}\n"
+                "def record_claude_output(path, **kw):\n"
+                "    open(LOG, 'a').write(json.dumps({'first': open(path).read()[:12], **kw}) + '\\n')\n"
+                "    if kw['role'] == 'planner':\n"
+                "        raise RuntimeError('ledger down')\n")
+            limit, ok = d / "limit", d / "claude"
+            limit.write_text('#!/bin/sh\necho \'{"is_error": true, "result": "hit your limit"}\'\n')
+            ok.write_text('#!/bin/sh\necho \'{"result": "Draft", "total_cost_usd": 0.5}\'\n')
+            for f in (limit, ok):
+                f.chmod(0o755)
+            run_dir = d / "runs" / "20261205T040212-write-x"
+            run_dir.mkdir(parents=True)
+            cfg = {"_dir": d, "name": "Demo", "usage_recorder": "recorder.py", "agents": [
+                {"output": "claude-json", "command": [str(limit)], "api_key_command": ["echo", "k"]},
+                {"output": "claude-json", "command": [str(ok)]}]}
+            runner = hn.Runner(cfg, d, run_dir, dry=False)
+            self.assertEqual(runner.run("round-2-writer", "p"), "Draft")
+            self.assertEqual(runner.run("plan", "p"), "Draft")
+            rows = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([(r["first"], r["role"], r["round"], r["billing"], r["profile"]) for r in rows], [
+                ('{"is_error":', "writer", 2, "api", "limit"), ('{"result": "', "writer", 2, "subscription", "claude"),
+                ('{"is_error":', "planner", None, "api", "limit"), ('{"result": "', "planner", None, "subscription", "claude")])
+            self.assertEqual({(r["source"], r["project"], r["run_id"], r["effort"]) for r in rows},
+                             {("help-writer", "demo", "20261205T040212-write-x", "medium")})
+            self.assertIn("usage of plan.out not recorded: ledger down", (run_dir / "agent.err").read_text())
+            self.assertIsNone(hn.Runner(cfg, d, run_dir, dry=True).record)
+            cfg["usage_recorder"] = "missing.py"
+            self.assertIsNone(hn.Runner(cfg, d, run_dir, dry=False).record)
+
+
 class EndToEndTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

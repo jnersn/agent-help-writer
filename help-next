@@ -32,13 +32,14 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 VERSION = "0.1.0"
 HERE = Path(__file__).resolve().parent
@@ -222,6 +223,28 @@ def agent_env(agent: Dict[str, Any]) -> Optional[Dict[str, str]]:
     return env
 
 
+STEP_RE = re.compile(r"^(?:round-(\d+)-)?(plan|writer|reviewer)$")
+
+
+def usage_recorder(cfg: Dict[str, Any], log: Path) -> Optional[Callable[..., Any]]:
+    """The plan's `usage_recorder` module's `record_claude_output`, or None when there is none or it won't load.
+
+    Recording is best effort: a missing module or an error in it never stops a run."""
+    value = cfg.get("usage_recorder")
+    if not value:
+        return None
+    path = plan_path(cfg, value)
+    try:
+        spec = importlib.util.spec_from_file_location("help_next_usage_recorder", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.record_claude_output
+    except Exception as e:  # noqa: BLE001 - any failure only turns recording off
+        with log.open("a") as err:
+            err.write(f"{now_iso()} usage_recorder {path} not loaded: {e}\n")
+        return None
+
+
 class Runner:
     """Runs the role agents in the app checkout and keeps their prompts and replies in the run directory."""
 
@@ -235,6 +258,22 @@ class Runner:
                 a["command"] = [str(plan_path(cfg, a["command"][0]))] + a["command"][1:]
         self.cost = 0.0
         self.log = run_dir / "agent.err"
+        self.record = None if dry else usage_recorder(cfg, self.log)
+
+    def record_usage(self, step: str, out: Path, agent: Dict[str, Any]) -> None:
+        """Hands one claude-json attempt to the plan's usage recorder, before a fallback overwrites it."""
+        if not self.record or agent.get("output") != "claude-json":
+            return
+        m = STEP_RE.match(step)
+        try:
+            self.record(out, source="help-writer", role="planner" if m and m.group(2) == "plan" else (m.group(2) if m else step),
+                        billing="api" if agent.get("api_key_command") else "subscription",
+                        profile=agent.get("profile") or Path(agent["command"][0]).name,
+                        project=str(self.cfg.get("name", "")).lower() or None, effort=self.effort,
+                        run_id=self.run_dir.name, round=int(m.group(1)) if m and m.group(1) else None)
+        except Exception as e:  # noqa: BLE001
+            with self.log.open("a") as err:
+                err.write(f"{now_iso()} usage of {out.name} not recorded: {e}\n")
 
     def inputs(self, role: str, files: Dict[str, str]) -> None:
         """Fresh `.help/` inputs for one agent: the shared rules, its role and the given files."""
@@ -264,6 +303,7 @@ class Runner:
             cmd = [values.get(a, a) for a in agent["command"]]
             with out.open("w") as f, self.log.open("a") as err:
                 subprocess.run(cmd, cwd=self.wt, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=err)
+            self.record_usage(step, out, agent)
             reply, cost = agent_result(out, agent.get("output", "text"))
             self.cost += cost
             if reply:

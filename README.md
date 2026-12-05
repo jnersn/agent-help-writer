@@ -90,7 +90,8 @@ help-next example-app publish         # one PR with every approved article
 | `max_rounds` | Writer and reviewer rounds before an article is left for the owner (3) |
 | `model`, `effort`, `dry_model`, `dry_effort` | Model settings for normal and `--dry` runs |
 | `issues_command` | Optional: prints recent issue titles, a weak signal for the planner |
-| `agents` | Optional: agent commands tried in turn until one replies (as in `agent-review-scheduler`): `command` with `{prompt}`, `{model}`, `{effort}`; `output` `claude-json` or `text`; `unset_env`; `api_key_command` |
+| `agents` | Optional: agent commands tried in turn until one replies (as in `agent-review-scheduler`): `command` with `{prompt}`, `{model}`, `{effort}`; `output` `claude-json` or `text`; `unset_env`; `api_key_command`; `profile` (name given to the usage recorder, default the command's name) |
+| `usage_recorder` | Optional: a Python file (relative to the plan) with `record_claude_output(path, *, source, role, billing, profile, project, effort, run_id, round)`. It's called after every `claude-json` attempt, failed ones included: `source` `help-writer`, `role` `planner`, `writer` or `reviewer`, `billing` `api` when the agent has an `api_key_command`, else `subscription`. Errors are logged to the run's `agent.err` and never stop a run; `--dry` records nothing |
 | `prompts_dir` | Optional: your own `common.md`, `planner.md`, `writer.md`, `reviewer.md` |
 
 ## The site
