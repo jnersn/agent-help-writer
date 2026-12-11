@@ -50,8 +50,19 @@ plan ──► topics.json ──► write ─► writer ─► reviewer ─┬�
   - `help-next PLAN publish` opens one PR with everything approved. When the
     PR merges, its topics become `published`.
 
-All agents run in a detached checkout of the app and cannot write anything.
-The script parses their replies and stores the results.
+The default agent runs in a detached checkout of the app with Claude Code's
+`--restricted` mode (`--tools Read,Glob,Grep`, no shell, no edits, no web, no
+MCP servers), which confines file reads to that checkout. If you define custom
+commands under `agents` in your plan, `help-next` does not add sandbox or
+read-only flags to them — restrict those commands yourself. The script parses
+their replies and stores the results.
+
+## Requirements
+
+- Unix-like OS (macOS or Linux; uses `fcntl.flock` for run/worktree locking)
+- Python 3.9+ and `git`
+- For the default agent: a recent [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI supporting `--restricted` and `--output-format json`
+- For `site` PR publishing: GitHub CLI (`gh`) signed in (or a custom `gh` command in `site`)
 
 ## Install
 
@@ -90,7 +101,7 @@ help-next example-app publish         # one PR with every approved article
 | `max_rounds` | Writer and reviewer rounds before an article is left for the owner (3) |
 | `model`, `effort`, `dry_model`, `dry_effort` | Model settings for normal and `--dry` runs |
 | `issues_command` | Optional: prints recent issue titles, a weak signal for the planner |
-| `agents` | Optional: agent commands tried in turn until one replies (as in `agent-review-scheduler`): `command` with `{prompt}`, `{model}`, `{effort}`; `output` `claude-json` or `text`; `unset_env`; `api_key_command`; `profile` (name given to the usage recorder, default the command's name) |
+| `agents` | Optional: agent commands tried in turn until one replies (same format as [agent-review-scheduler](https://github.com/jnersn/agent-review-scheduler)): `command` with `{prompt}`, `{model}`, `{effort}`; `output` `claude-json` or `text`; `unset_env`; `api_key_command`; `profile` (name given to the usage recorder, default the command's name) |
 | `usage_recorder` | Optional: a Python file (relative to the plan) with `record_claude_output(path, *, source, role, billing, profile, project, effort, run_id, round)`. It's called after every `claude-json` attempt, failed ones included: `source` `help-writer`, `role` `planner`, `writer` or `reviewer`, `billing` `api` when the agent has an `api_key_command`, else `subscription`. Errors are logged to the run's `agent.err` and never stop a run; `--dry` records nothing |
 | `prompts_dir` | Optional: your own `common.md`, `planner.md`, `writer.md`, `reviewer.md` |
 

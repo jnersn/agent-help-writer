@@ -309,5 +309,63 @@ class BriefTests(unittest.TestCase):
         self.assertNotIn("/x", text)
         self.assertNotIn("Site:", hn.brief("writer", {"app": "A", "site": {"repo": "/x"}}, "a" * 40, []))
 
+
+class RegressionTests(unittest.TestCase):
+    def test_article_about_rate_limits_is_not_mistaken_for_rate_limit_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "reply.out"
+            article = (
+                "=== ARTICLE ===\n"
+                "---\n"
+                'title: "Handle API rate limits"\n'
+                'summary: "What to do when you hit a rate limit."\n'
+                "sources:\n"
+                '  - "App/Client.swift:12"\n'
+                "---\n"
+                "Wait a minute and try again.\n"
+                "=== END ===\n"
+            )
+            out.write_text(json.dumps({"is_error": False, "result": article, "total_cost_usd": 0.01}))
+            reply, cost = hn.agent_result(out, "claude-json")
+            self.assertEqual(reply, article)
+            self.assertAlmostEqual(cost, 0.01)
+
+            err = Path(tmp) / "limit.out"
+            err.write_text(json.dumps({"is_error": False, "result": "You have hit your usage limit for today.", "total_cost_usd": 0.0}))
+            reply, _ = hn.agent_result(err, "claude-json")
+            self.assertIsNone(reply)
+
+    def test_front_matter_unquotes_escaped_quotes_for_approve(self):
+        article = hn.render_article(
+            {"id": "add-item", "kind": "flow", "impact": 5},
+            {"title": 'Use the "Add" button', "summary": 'Tap "Add" to begin.', "sources": ["App/Add.swift:1"]},
+            "Body text.",
+            "a" * 40,
+            {"verdict": "pass", "rounds": 1},
+        )
+        meta, body = hn.parse_front_matter(article)
+        self.assertEqual(meta["title"], 'Use the "Add" button')
+        self.assertEqual(meta["summary"], 'Tap "Add" to begin.')
+        self.assertEqual(body, "Body text.")
+
+    def test_default_agent_uses_restricted_mode(self):
+        self.assertIn("--restricted", hn.DEFAULT_AGENTS[0]["command"])
+
+    def test_write_refuses_published_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "plan"
+            plan_dir.mkdir()
+            state = plan_dir / "state"
+            state.mkdir()
+            (plan_dir / "help-plan.json").write_text(json.dumps({
+                "name": "ex", "app": "Ex", "repo": str(plan_dir), "output_dir": str(plan_dir / "out"),
+                "state_dir": str(state),
+            }))
+            hn.save_topics(state, [{"id": "done", "title": "Done", "kind": "flow", "impact": 5, "status": "published"}])
+            with self.assertRaises(SystemExit) as ctx:
+                hn.main([str(plan_dir / "help-plan.json"), "write", "done"])
+            self.assertIn("refusing to overwrite", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

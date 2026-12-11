@@ -53,11 +53,11 @@ ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)\n```", re.S)
 ARTICLE_RE = re.compile(r"^=== ARTICLE ===\s*\n(.*?)\n=== END ===[ \t]*\n?(.*)", re.S | re.M)
 LIMIT_RE = re.compile(r"session limit|usage limit|hit your limit|rate limit", re.I)
-# Claude Code restricted to reading: no shell, edits, web or subagents, no MCP servers, and no settings
-# (hooks, permissions) from the app's repository.
+# Claude Code restricted to reading inside the checkout: --restricted confines file tools to the
+# working directory and ignores user/project settings; no shell, edits, web, subagents or MCP servers.
 DEFAULT_AGENTS = [{
     "label": "claude (read-only)",
-    "command": ["claude", "--model", "{model}", "--effort", "{effort}",
+    "command": ["claude", "--restricted", "--model", "{model}", "--effort", "{effort}",
                 "--tools", "Read,Glob,Grep",
                 "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent",
                 "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -205,7 +205,12 @@ def agent_result(out: Path, output: str) -> Tuple[Optional[str], float]:
         if data.get("is_error"):
             return None, 0.0
         text, cost = data.get("result") or "", float(data.get("total_cost_usd") or 0)
-    if not text.strip() or LIMIT_RE.search("\n".join(text.strip().splitlines()[:3])):
+    stripped = text.strip()
+    if not stripped:
+        return None, cost
+    # Only treat short, unstructured replies as rate-limit messages (so articles about rate limits still pass).
+    has_payload = bool(ARTICLE_RE.search(stripped) or JSON_BLOCK_RE.search(stripped))
+    if not has_payload and len(stripped) < 400 and LIMIT_RE.search("\n".join(stripped.splitlines()[:3])):
         return None, cost
     return text, cost
 
@@ -407,6 +412,20 @@ def do_plan(cfg: Dict[str, Any], state: Path, topics: List[Topic], dry: bool) ->
 
 # Writing
 
+def unquote_yaml(value: str) -> str:
+    """Decode a double-quoted (JSON) or single-quoted YAML scalar without leaving escape backslashes."""
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
 def parse_front_matter(text: str) -> Tuple[Dict[str, Any], str]:
     """The simple front matter the writer returns (scalars and one-level lists) and the body after it."""
     m = re.match(r"---\s*\n(.*?)\n---\s*\n?(.*)", text.strip() + "\n", re.S)
@@ -419,12 +438,12 @@ def parse_front_matter(text: str) -> Tuple[Dict[str, Any], str]:
         if item and key:
             meta.setdefault(key, [])
             if isinstance(meta[key], list):
-                meta[key].append(item.group(1).strip().strip("\"'"))
+                meta[key].append(unquote_yaml(item.group(1).strip()))
             continue
         kv = re.match(r"([A-Za-z_][\w-]*):\s*(.*)", line)
         if kv:
             key, value = kv.group(1), kv.group(2).strip()
-            meta[key] = value.strip("\"'") if value else []
+            meta[key] = unquote_yaml(value) if value else []
     return meta, m.group(2).strip()
 
 
@@ -742,6 +761,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         except AgentFailed as e:
             print(f"help-next: {e}", file=sys.stderr)
             return 1
+        except subprocess.CalledProcessError as e:
+            cmd = " ".join(str(a) for a in e.cmd) if isinstance(e.cmd, list) else str(e.cmd)
+            detail = (e.stderr or e.stdout or "").strip()
+            print(f"help-next: command failed ({e.returncode}): {cmd}" + (f"\n{detail}" if detail else ""), file=sys.stderr)
+            return 1
+        except OSError as e:
+            print(f"help-next: {e}", file=sys.stderr)
+            return 1
 
 
 @contextlib.contextmanager
@@ -804,6 +831,11 @@ def run(args: argparse.Namespace, cfg: Dict[str, Any], state: Path) -> int:
         if topic is None:
             print("help-next: no proposed topics; run `help-next PLAN plan` first")
             return 0
+        if args.args and topic["status"] in ("approved", "in-pr", "published"):
+            raise SystemExit(
+                f"help-next: {topic['id']} is {topic['status']}; refusing to overwrite it "
+                f"(use `reject` or `set {topic['id']} proposed` first)"
+            )
         do_write(cfg, state, topics, topic, args.dry)
     else:  # next
         if sum(t["status"] == "proposed" for t in topics) < int(cfg.get("min_waiting", 2)):
