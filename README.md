@@ -56,7 +56,7 @@ The script parses their replies and stores the results.
 ## Install
 
 ```sh
-git clone <this repo> agent-help-writer
+git clone https://github.com/jnersn/agent-help-writer.git agent-help-writer
 agent-help-writer/install.sh        # links ~/.local/bin/help-next
 ```
 
